@@ -5,3 +5,6 @@
 - 相片輪播
 - AI 對話
 - ![鐘面預覽](ESP32%20智能鐘面預覽%20v2.png)
+## 硬件
+- Waveshare ESP32-S3 PhotoPainter
+- 7.3 吋 E6 全彩色電子墨水屏，800×480
