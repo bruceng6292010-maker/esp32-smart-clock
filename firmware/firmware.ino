@@ -1,13 +1,15 @@
 #include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
 #include <HTTPClient.h>
 #include <time.h>
 #include <GxEPD2_7C.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSans18pt7b.h>
+#include <Fonts/FreeSans12pt7b.h>
 #include <Wire.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
-#include "secrets.h"
 
 #define EPD_DC 8
 #define EPD_CS 9
@@ -19,6 +21,8 @@
 GxEPD2_7C<GxEPD2_730c_GDEP073E01, GxEPD2_730c_GDEP073E01::HEIGHT>
   display(GxEPD2_730c_GDEP073E01(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
 XPowersPMU power;
+Preferences prefs;
+WebServer server(80);
 
 String jsonStr(String s, String key) {
   int i = s.indexOf("\"" + key + "\":\"");
@@ -40,7 +44,6 @@ String httpGetRetry(String url) {
     HTTPClient http;
     http.begin(url);
     int code = http.GET();
-    Serial.printf("GET attempt %d code %d\n", attempt, code);
     if (code == 200) {
       String s = http.getString();
       http.end();
@@ -52,6 +55,69 @@ String httpGetRetry(String url) {
   return "";
 }
 
+void showSetupScreen() {
+  SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+  display.init(115200);
+  display.setRotation(0);
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    display.setFont(&FreeSansBold24pt7b);
+    display.setCursor(60, 100);
+    display.print("WiFi Setup");
+    display.setFont(&FreeSans18pt7b);
+    display.setCursor(60, 180);
+    display.print("1. Connect phone to WiFi:");
+    display.setTextColor(GxEPD_RED);
+    display.setCursor(60, 240);
+    display.print("BruceClock-Setup");
+    display.setTextColor(GxEPD_BLACK);
+    display.setCursor(60, 320);
+    display.print("2. Open browser:");
+    display.setTextColor(GxEPD_RED);
+    display.setCursor(60, 380);
+    display.print("192.168.4.1");
+  } while (display.nextPage());
+  display.hibernate();
+}
+
+void startSetupPortal() {
+  Serial.println("Setup portal mode");
+  showSetupScreen();
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("BruceClock-Setup");
+  server.on("/", []() {
+    int n = WiFi.scanNetworks();
+    String html = "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;padding:20px'>";
+    html += "<h2>智能鐘 Wi-Fi 設定</h2><form action='/save'>";
+    html += "<p>揀你屋企 Wi-Fi：<br><select name='ssid' style='font-size:18px;width:100%'>";
+    for (int i = 0; i < n; i++) {
+      html += "<option>" + WiFi.SSID(i) + "</option>";
+    }
+    html += "</select></p><p>Wi-Fi 密碼：<br><input name='pass' type='password' style='font-size:18px;width:100%'></p>";
+    html += "<p><button style='font-size:20px;padding:10px 30px'>儲存</button></p></form></body></html>";
+    server.send(200, "text/html", html);
+  });
+  server.on("/save", []() {
+    String ssid = server.arg("ssid");
+    String pass = server.arg("pass");
+    prefs.begin("clock", false);
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    prefs.end();
+    server.send(200, "text/html", "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;padding:20px'><h2>儲存成功</h2><p>相框會重新開機連接 Wi-Fi。</p></body></html>");
+    delay(2000);
+    ESP.restart();
+  });
+  server.begin();
+  while (true) {
+    server.handleClient();
+    delay(10);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   Wire.begin(47, 48);
@@ -61,9 +127,26 @@ void setup() {
   }
   delay(100);
 
+  prefs.begin("clock", true);
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  prefs.end();
+
+  if (ssid.length() == 0) {
+    startSetupPortal();
+  }
+
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  int waited = 0;
+  while (WiFi.status() != WL_CONNECTED && waited < 30) {
+    delay(500);
+    waited++;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi connect failed, setup portal");
+    startSetupPortal();
+  }
   Serial.println("WiFi connected");
 
   String city = "Unknown";
@@ -76,7 +159,6 @@ void setup() {
     lon = jsonNum(loc, "lon");
     offset = (long)jsonNum(loc, "offset");
   }
-  Serial.printf("City %s lat %.2f lon %.2f offset %ld\n", city.c_str(), lat, lon, offset);
 
   configTime(offset, 0, "pool.ntp.org", "time.google.com");
   struct tm tmInfo;
@@ -99,7 +181,7 @@ void setup() {
     if (ci >= 0) w = w.substring(ci);
     temp = jsonNum(w, "temperature_2m");
   }
-  Serial.printf("%s %s %.1fC\n", dateStr.c_str(), timeStr.c_str(), temp);
+  Serial.printf("%s %s %s %.1fC\n", dateStr.c_str(), timeStr.c_str(), city.c_str(), temp);
 
   SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
   display.init(115200);
