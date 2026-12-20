@@ -2,6 +2,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <time.h>
 #include <GxEPD2_7C.h>
 #include <Fonts/FreeSansBold24pt7b.h>
@@ -17,12 +18,14 @@
 #define EPD_MOSI 11
 #define EPD_RST 12
 #define EPD_BUSY 13
+#define BOOT_PIN 0
 
 GxEPD2_7C<GxEPD2_730c_GDEP073E01, GxEPD2_730c_GDEP073E01::HEIGHT>
   display(GxEPD2_730c_GDEP073E01(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
 XPowersPMU power;
 Preferences prefs;
 WebServer server(80);
+const char *alpn_protos[] = {"http/1.1", NULL};
 
 String jsonStr(String s, String key) {
   int i = s.indexOf("\"" + key + "\":\"");
@@ -84,30 +87,29 @@ void showSetupScreen() {
 }
 
 void startSetupPortal() {
-  Serial.println("Setup portal mode");
   showSetupScreen();
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("BruceClock-Setup");
   server.on("/", []() {
     int n = WiFi.scanNetworks();
     String html = "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;padding:20px'>";
-    html += "<h2>智能鐘 Wi-Fi 設定</h2><form action='/save'>";
+    html += "<h2>智能鐘設定</h2><form action='/save' method='post'>";
     html += "<p>揀你屋企 Wi-Fi：<br><select name='ssid' style='font-size:18px;width:100%'>";
     for (int i = 0; i < n; i++) {
       html += "<option>" + WiFi.SSID(i) + "</option>";
     }
     html += "</select></p><p>Wi-Fi 密碼：<br><input name='pass' type='password' style='font-size:18px;width:100%'></p>";
+    html += "<p>Google Calendar iCal 私人連結（可選）：<br><input name='ical' style='font-size:14px;width:100%'></p>";
     html += "<p><button style='font-size:20px;padding:10px 30px'>儲存</button></p></form></body></html>";
     server.send(200, "text/html", html);
   });
-  server.on("/save", []() {
-    String ssid = server.arg("ssid");
-    String pass = server.arg("pass");
+  server.on("/save", HTTP_POST, []() {
     prefs.begin("clock", false);
-    prefs.putString("ssid", ssid);
-    prefs.putString("pass", pass);
+    prefs.putString("ssid", server.arg("ssid"));
+    prefs.putString("pass", server.arg("pass"));
+    prefs.putString("ical", server.arg("ical"));
     prefs.end();
-    server.send(200, "text/html", "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;padding:20px'><h2>儲存成功</h2><p>相框會重新開機連接 Wi-Fi。</p></body></html>");
+    server.send(200, "text/html", "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;padding:20px'><h2>儲存成功</h2><p>相框會重新開機。</p></body></html>");
     delay(2000);
     ESP.restart();
   });
@@ -118,8 +120,86 @@ void startSetupPortal() {
   }
 }
 
+String fetchNextEvent(String icalUrl, long offset) {
+  icalUrl.trim();
+  if (icalUrl.length() == 0) return "iCal not set";
+  String body = "";
+  int code = 0;
+  String tlsErr = "";
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setHandshakeTimeout(30);
+    client.setAlpnProtocols(alpn_protos);
+    HTTPClient http;
+    http.setTimeout(20000);
+    http.useHTTP10(true);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.begin(client, icalUrl);
+    code = http.GET();
+    if (code == 200) {
+      body = http.getString();
+      http.end();
+      break;
+    }
+    char err[100];
+    client.lastError(err, sizeof(err));
+    tlsErr = err;
+    http.end();
+    delay(2000);
+  }
+  if (code != 200) return "HTTP " + String(code) + " " + tlsErr;
+  if (body.length() == 0) return "iCal empty body";
+
+  time_t nowUtc = time(nullptr);
+  struct tm nowTm;
+  gmtime_r(&nowUtc, &nowTm);
+  char nowBuf[20];
+  strftime(nowBuf, sizeof(nowBuf), "%Y%m%dT%H%M%S", &nowTm);
+  String nowStr = nowBuf;
+
+  String bestStart = "99999999T999999";
+  String bestTitle = "";
+  int pos = 0;
+  String curStart = "", curTitle = "";
+  while (pos < (int)body.length()) {
+    int nl = body.indexOf('\n', pos);
+    if (nl < 0) nl = body.length();
+    String line = body.substring(pos, nl);
+    line.trim();
+    pos = nl + 1;
+    if (line.startsWith("DTSTART")) {
+      int c = line.indexOf(':');
+      curStart = line.substring(c + 1);
+    } else if (line.startsWith("SUMMARY:")) {
+      curTitle = line.substring(8);
+    } else if (line == "END:VEVENT") {
+      if (curStart.length() >= 15 && curStart >= nowStr && curStart < bestStart) {
+        bestStart = curStart;
+        bestTitle = curTitle;
+      }
+      curStart = ""; curTitle = "";
+    }
+  }
+  if (bestTitle.length() == 0) return "No upcoming event";
+  struct tm et = {};
+  et.tm_year = bestStart.substring(0, 4).toInt() - 1900;
+  et.tm_mon = bestStart.substring(4, 6).toInt() - 1;
+  et.tm_mday = bestStart.substring(6, 8).toInt();
+  et.tm_hour = bestStart.substring(9, 11).toInt();
+  et.tm_min = bestStart.substring(11, 13).toInt();
+  setenv("TZ", "UTC0", 1); tzset();
+  time_t epoch = mktime(&et) + offset;
+  struct tm lt;
+  gmtime_r(&epoch, &lt);
+  char buf[20];
+  strftime(buf, sizeof(buf), "%m/%d %H:%M", &lt);
+  return String(buf) + " " + bestTitle;
+}
+
 void setup() {
   Serial.begin(115200);
+  pinMode(BOOT_PIN, INPUT_PULLUP);
   Wire.begin(47, 48);
   if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48)) {
     power.setALDO4Voltage(3300);
@@ -127,14 +207,15 @@ void setup() {
   }
   delay(100);
 
+  if (digitalRead(BOOT_PIN) == LOW) startSetupPortal();
+
   prefs.begin("clock", true);
   String ssid = prefs.getString("ssid", "");
   String pass = prefs.getString("pass", "");
+  String ical = prefs.getString("ical", "");
   prefs.end();
 
-  if (ssid.length() == 0) {
-    startSetupPortal();
-  }
+  if (ssid.length() == 0) startSetupPortal();
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid.c_str(), pass.c_str());
@@ -143,11 +224,7 @@ void setup() {
     delay(500);
     waited++;
   }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi connect failed, setup portal");
-    startSetupPortal();
-  }
-  Serial.println("WiFi connected");
+  if (WiFi.status() != WL_CONNECTED) startSetupPortal();
 
   String city = "Unknown";
   float lat = 0, lon = 0;
@@ -181,7 +258,8 @@ void setup() {
     if (ci >= 0) w = w.substring(ci);
     temp = jsonNum(w, "temperature_2m");
   }
-  Serial.printf("%s %s %s %.1fC\n", dateStr.c_str(), timeStr.c_str(), city.c_str(), temp);
+
+  String nextEvent = fetchNextEvent(ical, offset);
 
   SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
   display.init(115200);
@@ -200,9 +278,12 @@ void setup() {
     display.setFont(&FreeSans18pt7b);
     display.setCursor(60, 250);
     display.printf("%s  %.1f C", city.c_str(), temp);
+    display.setFont(&FreeSans12pt7b);
+    display.setTextColor(GxEPD_BLUE);
+    display.setCursor(60, 330);
+    display.print("Next: " + nextEvent);
   } while (display.nextPage());
   display.hibernate();
-  Serial.println("Done, sleep 60s");
 
   power.disableALDO4();
   esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
