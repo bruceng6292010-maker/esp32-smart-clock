@@ -26,7 +26,8 @@
 #define EPD_BUSY 13
 #define KEY_PIN 4  // KEY掣 GPIO4，低電平，官方config.h核實
 int page = 0;        // 0=月曆日程 1=九天預報（存 NVS，restart/斷電都保留）
-int wakeCount = 0;   // 每分鐘醒一次，夠3次切版面（存 NVS）
+uint32_t lastSwitchEpoch = 0;  // 上次切版面嘅 NTP 時間（存 NVS）
+bool manualSwitchPending = false;  // 撳KEY切咗，等 NTP 同步後更新 lastSwitchEpoch
 volatile bool keyPressedFlag = false;  // 醒住嗰陣撳 KEY 嘅中斷旗標
 void IRAM_ATTR keyISR() { keyPressedFlag = true; }
 
@@ -43,17 +44,16 @@ void savePageState() {
   Preferences ps;
   ps.begin("pagestate", false);
   ps.putInt("page", page);
-  ps.putInt("wake", wakeCount);
+  ps.putUInt("lastsw", lastSwitchEpoch);
   ps.end();
 }
 void loadPageState() {
   Preferences ps;
   ps.begin("pagestate", true);
   page = ps.getInt("page", 0);
-  wakeCount = ps.getInt("wake", 0);
+  lastSwitchEpoch = ps.getUInt("lastsw", 0);
   ps.end();
   if (page != 0 && page != 1) page = 0;
-  if (wakeCount < 0 || wakeCount > 3) wakeCount = 0;
 }
 const char *alpn_protos[] = {"http/1.1", NULL};
 
@@ -410,16 +410,16 @@ void setup() {
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   loadPageState();  // 由 NVS 讀返版面，restart 後唔會變返第一版
   if (cause == ESP_SLEEP_WAKEUP_EXT0) {  // 瞓緊撳KEY即刻切版面
-    page = 1 - page; wakeCount = 0;
+    page = 1 - page;
+    manualSwitchPending = true;  // NTP 同步後先更新計時起點
     Serial.printf("KEY pressed, switch to page %d\n", page);
     savePageState();
-  } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
-    wakeCount++;
-    if (wakeCount >= 3) { page = 1 - page; wakeCount = 0; }  // 每3分鐘自動切換
-    savePageState();
   }
-  // 其他情況（例如醒住撳KEY之後 ESP.restart()）：page 已由 NVS 讀返，唔重置
-  Serial.printf("Page %d wakeCount %d cause %d\n", page, wakeCount, (int)cause);
+  // 自動切換唔再靠 wake cause 計數：呢塊板 restart 連 RTC 記憶都唔保留，
+  // wake cause 可能唔係 TIMER，wakeCount 永遠去唔到3，版面就唔切。
+  // 改用真實時間：NTP 同步後比較 lastSwitchEpoch，夠180秒就切（見下面）。
+  Serial.printf("Page %d lastSwitch %lu cause %d\n", page,
+                (unsigned long)lastSwitchEpoch, (int)cause);
   // 等 KEY 放開先開中斷，避免 ext0 嗰下撳掣觸發多次
   unsigned long keyWait = millis();
   while (digitalRead(KEY_PIN) == LOW && millis() - keyWait < 3000) delay(10);
@@ -471,6 +471,23 @@ void setup() {
     dateStr = buf;
     const char *weeks[] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
     weekStr = weeks[tmInfo.tm_wday];
+  }
+  // 每3分鐘自動切換：用 NTP 真實時間判斷，唔靠 wake cause / 瞓醒次數。
+  // 電池模式每分鐘醒一次刷新，夠180秒嗰次開機就切；USB 模式下面 loop 另有計時。
+  {
+    time_t nowEpoch = time(nullptr);
+    if (nowEpoch > 1700000000) {  // NTP 同步成功先計
+      if (manualSwitchPending || lastSwitchEpoch == 0) {
+        lastSwitchEpoch = (uint32_t)nowEpoch;
+        manualSwitchPending = false;
+        savePageState();
+      } else if (nowEpoch - (time_t)lastSwitchEpoch >= 180) {
+        page = 1 - page;
+        lastSwitchEpoch = (uint32_t)nowEpoch;
+        Serial.printf("Auto switch (180s) to page %d\n", page);
+        savePageState();
+      }
+    }
   }
 
   // 香港天文台開放數據：室外溫度濕度＋天氣圖示＋警告信號
@@ -791,7 +808,8 @@ void setup() {
       if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {  // 醒住嗰陣撳KEY即切版面
         delay(50);
         if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {
-          page = 1 - page; wakeCount = 0;
+          page = 1 - page;
+          lastSwitchEpoch = (uint32_t)time(nullptr);
           Serial.printf("KEY while awake, switch to page %d\n", page);
           savePageState();  // 先寫入 NVS，restart 後讀得返
           ESP.restart();
@@ -799,7 +817,8 @@ void setup() {
       }
       if (millis() - start >= 3UL * 60UL * 1000UL) {
         // 插住 USB 都要每3分鐘自動切版面，唔好等夠3次瞓醒（要18分鐘）
-        page = 1 - page; wakeCount = 0;
+        page = 1 - page;
+        lastSwitchEpoch = (uint32_t)time(nullptr);
         Serial.printf("USB 3min auto switch to page %d\n", page);
         savePageState();
         ESP.restart();
@@ -811,7 +830,8 @@ void setup() {
 
   // 畫面刷新期間撳咗 KEY（中斷記低咗）：瞓之前切版面再畫
   if (keyPressedFlag) {
-    page = 1 - page; wakeCount = 0;
+    page = 1 - page;
+    lastSwitchEpoch = (uint32_t)time(nullptr);
     Serial.printf("KEY during refresh, switch to page %d\n", page);
     savePageState();
     ESP.restart();
