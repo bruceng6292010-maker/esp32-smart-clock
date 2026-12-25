@@ -6,6 +6,8 @@
 #include <LittleFS.h>
 #include <time.h>
 #include <GxEPD2_7C.h>
+#include <U8g2_for_Adafruit_GFX.h>
+#include "u8g2_font_unifont_h_chinese4.h"  // 繁簡通用常用字（7199字）
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSans18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
@@ -25,6 +27,7 @@
 
 GxEPD2_7C<GxEPD2_730c_GDEP073E01, GxEPD2_730c_GDEP073E01::HEIGHT>
   display(GxEPD2_730c_GDEP073E01(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
+U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 XPowersPMU power;
 Preferences prefs;
 WebServer server(80);
@@ -281,6 +284,7 @@ void setup() {
   if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48)) {
     power.setALDO4Voltage(3300);
     power.enableALDO4();
+    power.enableVbusVoltageMeasure();  // 俾下面偵測 USB 插入用
     Serial.println("Display power on");
   } else {
     Serial.println("PMU not found");
@@ -369,6 +373,11 @@ void setup() {
 
   SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
   display.init(115200);
+  u8g2Fonts.begin(display);
+  u8g2Fonts.setFontMode(1);
+  u8g2Fonts.setFontDirection(0);
+  u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+  u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
   display.setRotation(0);
   display.setFullWindow();
   display.firstPage();
@@ -417,16 +426,33 @@ void setup() {
 
     display.drawFastHLine(0, 372, 800, GxEPD_BLACK);
     display.setFont(&FreeSans9pt7b);
+    u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
     for (int i = 0; i < eventCount; i++) {
       display.setTextColor(GxEPD_BLUE);
       display.setCursor(24, 400 + i * 28);
       display.printf("%d.", i + 1);
-      display.setTextColor(GxEPD_BLACK);
-      display.setCursor(60, 400 + i * 28);
-      display.print(events[i]);
+      u8g2Fonts.setCursor(60, 400 + i * 28);
+      u8g2Fonts.print(events[i]);
     }
   } while (display.nextPage());
   display.hibernate();
+
+  // 插住 USB 嗰陣唔好即刻深層睡眠，否則 USB port 消失、upload 唔到。
+  // 有 USB：熄 Wi-Fi 省電，留醒最多 5 分鐘俾 upload，拔線就即刻瞓；
+  // 5 分鐘後照瞓 60 秒，醒返刷新畫面，再俾下一個 5 分鐘 upload 窗口，
+  // 咁插住 USB 用嗰陣個鐘都唔會停喺舊時間。
+  // 冇 USB（電池）：照舊瞓 60 秒。
+  if (power.isVbusIn() || power.getVbusVoltage() > 4000) {
+    Serial.println("USB connected, staying awake for upload (max 5 min)");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    unsigned long start = millis();
+    while (millis() - start < 5UL * 60UL * 1000UL) {
+      if (!power.isVbusIn() && power.getVbusVoltage() <= 4000) break;
+      delay(1000);
+    }
+    Serial.println("USB awake window ended, deep sleep 60s");
+  }
 
   esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
   esp_deep_sleep_start();
