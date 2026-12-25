@@ -14,6 +14,7 @@
 #include <Fonts/FreeSans12pt7b.h>
 #include <Fonts/FreeSans9pt7b.h>
 #include <Wire.h>
+#include "driver/rtc_io.h"
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 
@@ -23,6 +24,11 @@
 #define EPD_MOSI 11
 #define EPD_RST 12
 #define EPD_BUSY 13
+#define KEY_PIN 4  // KEY掣 GPIO4，低電平，官方config.h核實
+int page = 0;        // 0=月曆日程 1=九天預報（存 NVS，restart/斷電都保留）
+int wakeCount = 0;   // 每分鐘醒一次，夠3次切版面（存 NVS）
+volatile bool keyPressedFlag = false;  // 醒住嗰陣撳 KEY 嘅中斷旗標
+void IRAM_ATTR keyISR() { keyPressedFlag = true; }
 
 GxEPD2_7C<GxEPD2_730c_GDEP073E01, GxEPD2_730c_GDEP073E01::HEIGHT>
   display(GxEPD2_730c_GDEP073E01(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
@@ -30,6 +36,25 @@ U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 XPowersPMU power;
 Preferences prefs;
 WebServer server(80);
+
+// RTC_DATA_ATTR 喺呢塊板 ESP.restart() 後冇保留（Serial 證據：switch to page 1
+// 之後 restart 變返 Page 0），所以版面狀態改存 NVS Preferences。
+void savePageState() {
+  Preferences ps;
+  ps.begin("pagestate", false);
+  ps.putInt("page", page);
+  ps.putInt("wake", wakeCount);
+  ps.end();
+}
+void loadPageState() {
+  Preferences ps;
+  ps.begin("pagestate", true);
+  page = ps.getInt("page", 0);
+  wakeCount = ps.getInt("wake", 0);
+  ps.end();
+  if (page != 0 && page != 1) page = 0;
+  if (wakeCount < 0 || wakeCount > 3) wakeCount = 0;
+}
 const char *alpn_protos[] = {"http/1.1", NULL};
 
 String jsonStr(String s, String key) {
@@ -105,7 +130,8 @@ String warningText(String w) {
 // 天氣圖示（六色繪圖）cx,cy 中心，約 36x28
 // HKO icon: 50晴 51/52多雲 53/54驟雨 60多雲 61陰 62小雨 63雨 64大雨 65雷暴
 // 70-77夜晴 80大風 81乾燥 82潮濕 83霧 84薄霧 85煙霞 90酷熱 91和暖 92清涼 93寒冷
-void drawWeatherIcon(int cx, int cy, int icon) {
+void drawWeatherIcon(int cx, int cy, int icon, bool onWhite = false) {
+  uint16_t cloudCol = onWhite ? GxEPD_BLUE : GxEPD_WHITE;
   auto sun = [&](int x,int y,int r){
     display.fillCircle(x,y,r,GxEPD_YELLOW);
     for(int a=0;a<8;a++){ float t=a*PI/4;
@@ -120,23 +146,23 @@ void drawWeatherIcon(int cx, int cy, int icon) {
       display.drawLine(dx,y,dx-3,y+8,GxEPD_BLUE); display.drawLine(dx+1,y,dx-2,y+8,GxEPD_BLUE); }
   };
   if (icon==50 || (icon>=70 && icon<=77)) { sun(cx,cy,10); }
-  else if (icon==51 || icon==52) { sun(cx-9,cy-6,8); cloud(cx+4,cy+5,GxEPD_WHITE); }
-  else if (icon==53 || icon==54) { sun(cx-10,cy-7,7); cloud(cx+3,cy+2,GxEPD_WHITE); rain(cx+3,cy+12,3); }
-  else if (icon==60) { cloud(cx,cy,GxEPD_WHITE); }
-  else if (icon==61) { cloud(cx-4,cy-4,GxEPD_WHITE); cloud(cx+5,cy+6,GxEPD_BLUE); }
-  else if (icon==62) { cloud(cx,cy-5,GxEPD_WHITE); rain(cx,cy+6,3); }
-  else if (icon==63) { cloud(cx,cy-5,GxEPD_WHITE); rain(cx,cy+6,4); }
+  else if (icon==51 || icon==52) { sun(cx-9,cy-6,8); cloud(cx+4,cy+5,cloudCol); }
+  else if (icon==53 || icon==54) { sun(cx-10,cy-7,7); cloud(cx+3,cy+2,cloudCol); rain(cx+3,cy+12,3); }
+  else if (icon==60) { cloud(cx,cy,cloudCol); }
+  else if (icon==61) { cloud(cx-4,cy-4,cloudCol); cloud(cx+5,cy+6,GxEPD_BLUE); }
+  else if (icon==62) { cloud(cx,cy-5,cloudCol); rain(cx,cy+6,3); }
+  else if (icon==63) { cloud(cx,cy-5,cloudCol); rain(cx,cy+6,4); }
   else if (icon==64) { cloud(cx,cy-6,GxEPD_BLUE); rain(cx,cy+5,5); }
   else if (icon==65) { cloud(cx,cy-6,GxEPD_BLUE);
     display.fillTriangle(cx+2,cy+4,cx-6,cy+16,cx+1,cy+16,GxEPD_YELLOW);
     display.fillTriangle(cx+1,cy+12,cx-4,cy+22,cx+6,cy+10,GxEPD_YELLOW); }
   else if (icon==83 || icon==84 || icon==85) {
-    for(int i=0;i<3;i++) display.drawFastHLine(cx-16,cy-6+i*7,32,GxEPD_WHITE); }
+    for(int i=0;i<3;i++) display.drawFastHLine(cx-16,cy-6+i*7,32,cloudCol); }
   else if (icon==80) {
-    for(int i=0;i<3;i++){ display.drawFastHLine(cx-16,cy-7+i*7,24,GxEPD_WHITE);
-      display.drawCircle(cx+11,cy-7+i*7,4,GxEPD_WHITE); } }
+    for(int i=0;i<3;i++){ display.drawFastHLine(cx-16,cy-7+i*7,24,cloudCol);
+      display.drawCircle(cx+11,cy-7+i*7,4,cloudCol); } }
   else if (icon>=90 && icon<=93) { sun(cx,cy,9); }
-  else { cloud(cx,cy,GxEPD_WHITE); }
+  else { cloud(cx,cy,cloudCol); }
 }
 
 void startSetupPortal() {
@@ -380,6 +406,25 @@ bool readSHTC3(float &tempC, float &rh) {
 
 void setup() {
   Serial.begin(115200);
+  pinMode(KEY_PIN, INPUT_PULLUP);
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  loadPageState();  // 由 NVS 讀返版面，restart 後唔會變返第一版
+  if (cause == ESP_SLEEP_WAKEUP_EXT0) {  // 瞓緊撳KEY即刻切版面
+    page = 1 - page; wakeCount = 0;
+    Serial.printf("KEY pressed, switch to page %d\n", page);
+    savePageState();
+  } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+    wakeCount++;
+    if (wakeCount >= 3) { page = 1 - page; wakeCount = 0; }  // 每3分鐘自動切換
+    savePageState();
+  }
+  // 其他情況（例如醒住撳KEY之後 ESP.restart()）：page 已由 NVS 讀返，唔重置
+  Serial.printf("Page %d wakeCount %d cause %d\n", page, wakeCount, (int)cause);
+  // 等 KEY 放開先開中斷，避免 ext0 嗰下撳掣觸發多次
+  unsigned long keyWait = millis();
+  while (digitalRead(KEY_PIN) == LOW && millis() - keyWait < 3000) delay(10);
+  keyPressedFlag = false;
+  attachInterrupt(digitalPinToInterrupt(KEY_PIN), keyISR, FALLING);
   Wire.begin(47, 48);
   if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48)) {
     power.setALDO4Voltage(3300);
@@ -443,7 +488,34 @@ void setup() {
   Serial.printf("HKO out %.0fC %d%% icon %d warn %s\n", outTemp, outRH, hkoIcon, warn.c_str());
 
   String events[8];
-  int eventCount = fetchEvents(ical, offset, events);
+  int eventCount = 0;
+  struct Fc { String date, week; int hi, lo, maxrh, minrh, icon; };
+  Fc fc[9]; int fcCount = 0;
+  if (page == 0) {
+    eventCount = fetchEvents(ical, offset, events);
+  } else {
+    String fnd = httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=tc");
+    int pos = 0;
+    while (fcCount < 9) {
+      int i = fnd.indexOf("\"forecastDate\"", pos);
+      if (i < 0) break;
+      String seg = fnd.substring(i, i + 700);
+      fc[fcCount].date = jsonStr(seg, "forecastDate");
+      fc[fcCount].week = jsonStr(seg, "week");
+      int a = seg.indexOf("\"forecastMaxtemp\"");
+      fc[fcCount].hi = a >= 0 ? (int)jsonNum(seg.substring(a), "value") : 0;
+      a = seg.indexOf("\"forecastMintemp\"");
+      fc[fcCount].lo = a >= 0 ? (int)jsonNum(seg.substring(a), "value") : 0;
+      a = seg.indexOf("\"forecastMaxrh\"");
+      fc[fcCount].maxrh = a >= 0 ? (int)jsonNum(seg.substring(a), "value") : 0;
+      a = seg.indexOf("\"forecastMinrh\"");
+      fc[fcCount].minrh = a >= 0 ? (int)jsonNum(seg.substring(a), "value") : 0;
+      fc[fcCount].icon = (int)jsonNum(seg, "ForecastIcon");
+      fcCount++;
+      pos = i + 10;
+    }
+    Serial.printf("Forecast days %d\n", fcCount);
+  }
 
   SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
   display.init(115200);
@@ -452,7 +524,7 @@ void setup() {
   u8g2Fonts.setFontDirection(0);
   u8g2Fonts.setForegroundColor(GxEPD_BLACK);
   u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
-  display.setRotation(0);
+  display.setRotation(2);  // 相框倒轉擺，顯示旋轉180度
   display.setFullWindow();
   const char *monthNames[] = {"January","February","March","April","May","June",
                               "July","August","September","October","November","December"};
@@ -526,6 +598,7 @@ void setup() {
     }
     u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
 
+    if (page == 0) {
     // 左右各佔一半
     display.drawFastVLine(400, 44, 436, GxEPD_BLACK);
 
@@ -645,6 +718,60 @@ void setup() {
         u8g2Fonts.print(line2);
       }
     }
+    } else {
+      // 第二版面：九天天氣預報（中文）
+      u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
+      u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+      u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+      const char *title = "九天天氣預報";
+      int tw2 = u8g2Fonts.getUTF8Width(title);
+      u8g2Fonts.setCursor((800 - tw2) / 2, 84);
+      u8g2Fonts.print(title);
+      if (fcCount == 0) {
+        const char *msg = "天氣預報攞唔到";
+        u8g2Fonts.setCursor((800 - u8g2Fonts.getUTF8Width(msg)) / 2, 240);
+        u8g2Fonts.print(msg);
+      }
+      for (int i = 0; i < fcCount; i++) {
+        int cx = 44 + i * 88;  // 九欄，每欄88px
+        if (i > 0) display.drawFastVLine(cx - 44, 110, 340, GxEPD_BLUE);
+        // 日期 MM/DD
+        String d = fc[i].date.length() == 8 ? fc[i].date.substring(4,6) + "/" + fc[i].date.substring(6,8) : fc[i].date;
+        display.setFont(&FreeSans12pt7b);
+        display.setTextColor(GxEPD_BLACK);
+        int16_t bx2, by2; uint16_t bw2, bh2;
+        display.getTextBounds(d, 0, 0, &bx2, &by2, &bw2, &bh2);
+        display.setCursor(cx - bw2/2, 132);
+        display.print(d);
+        // 星期中文
+        u8g2Fonts.setForegroundColor(GxEPD_BLUE);
+        int ww = u8g2Fonts.getUTF8Width(fc[i].week.c_str());
+        u8g2Fonts.setCursor(cx - ww/2, 162);
+        u8g2Fonts.print(fc[i].week);
+        // 天氣圖示
+        drawWeatherIcon(cx, 205, fc[i].icon, true);
+        // 最高溫紅 / 最低溫藍
+        display.setFont(&FreeSansBold18pt7b);
+        display.setTextColor(GxEPD_RED);
+        display.getTextBounds(String(fc[i].hi), 0, 0, &bx2, &by2, &bw2, &bh2);
+        display.setCursor(cx - bw2/2 - 4, 278);
+        display.print(fc[i].hi);
+        display.drawCircle(cx + bw2/2 + 2, 258, 4, GxEPD_RED);
+        display.setTextColor(GxEPD_BLUE);
+        display.getTextBounds(String(fc[i].lo), 0, 0, &bx2, &by2, &bw2, &bh2);
+        display.setCursor(cx - bw2/2 - 4, 322);
+        display.print(fc[i].lo);
+        display.drawCircle(cx + bw2/2 + 2, 302, 4, GxEPD_BLUE);
+        // 濕度範圍
+        display.setFont(&FreeSans9pt7b);
+        display.setTextColor(GxEPD_BLACK);
+        String rh = String(fc[i].minrh) + "-" + String(fc[i].maxrh) + "%";
+        display.getTextBounds(rh, 0, 0, &bx2, &by2, &bw2, &bh2);
+        display.setCursor(cx - bw2/2, 362);
+        display.print(rh);
+        // 濕字字體冇，唔顯示標籤
+      }
+    }
 
   } while (display.nextPage());
   display.hibernate();
@@ -661,12 +788,39 @@ void setup() {
     unsigned long start = millis();
     while (millis() - start < 5UL * 60UL * 1000UL) {
       if (!power.isVbusIn() && power.getVbusVoltage() <= 4000) break;
-      delay(1000);
+      if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {  // 醒住嗰陣撳KEY即切版面
+        delay(50);
+        if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {
+          page = 1 - page; wakeCount = 0;
+          Serial.printf("KEY while awake, switch to page %d\n", page);
+          savePageState();  // 先寫入 NVS，restart 後讀得返
+          ESP.restart();
+        }
+      }
+      if (millis() - start >= 3UL * 60UL * 1000UL) {
+        // 插住 USB 都要每3分鐘自動切版面，唔好等夠3次瞓醒（要18分鐘）
+        page = 1 - page; wakeCount = 0;
+        Serial.printf("USB 3min auto switch to page %d\n", page);
+        savePageState();
+        ESP.restart();
+      }
+      delay(200);
     }
     Serial.println("USB awake window ended, deep sleep 60s");
   }
 
+  // 畫面刷新期間撳咗 KEY（中斷記低咗）：瞓之前切版面再畫
+  if (keyPressedFlag) {
+    page = 1 - page; wakeCount = 0;
+    Serial.printf("KEY during refresh, switch to page %d\n", page);
+    savePageState();
+    ESP.restart();
+  }
+
   esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY_PIN, 0);  // 撳KEY低電平喚醒切版面
+  rtc_gpio_pullup_en((gpio_num_t)KEY_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)KEY_PIN);
   esp_deep_sleep_start();
 }
 
