@@ -27,7 +27,7 @@
 #define EPD_BUSY 13
 #define KEY_PIN 4  // KEY掣 GPIO4，低電平，官方config.h核實
 #define AXP_IRQ_PIN 21  // AXP2101 IRQ -> GPIO21（官方 v2.0 原理圖 GP21 AXP_IRQ），低電平
-int page = 0;        // 0=月曆日程 1=九天預報 2=全屏相片（存 NVS，restart/斷電都保留）
+int page = 0;        // 0=月曆日程 1=九天預報 2=全屏相片 3=中文通勝（存 NVS，restart/斷電都保留）
 uint32_t lastSwitchEpoch = 0;  // 上次切版面嘅 NTP 時間（存 NVS）
 bool manualSwitchPending = false;  // 撳KEY切咗，等 NTP 同步後更新 lastSwitchEpoch
 volatile bool keyPressedFlag = false;  // 醒住嗰陣撳 KEY 嘅中斷旗標
@@ -56,7 +56,7 @@ void loadPageState() {
   page = ps.getInt("page", 0);
   lastSwitchEpoch = ps.getUInt("lastsw", 0);
   ps.end();
-  if (page < 0 || page > 2) page = 0;
+  if (page < 0 || page > 3) page = 0;
 }
 const char *alpn_protos[] = {"http/1.1", NULL};
 
@@ -686,6 +686,226 @@ bool readSHTC3(float &tempC, float &rh) {
   return ok;
 }
 
+
+// ===== 第四版面：中文通勝（12zodiacs API，每日攞一次 cache 落 LittleFS）=====
+struct TungShing {
+  bool ok = false;
+  String lunar, pillar, yi, ji, clash, xi, cai, fu, nayin, color, shujiu;
+  String rel[12];
+};
+TungShing tsData;
+
+// JSON 入面 \uXXXX 解返做 UTF-8
+String decodeUnicode(String s) {
+  String out = "";
+  for (int i = 0; i < (int)s.length(); i++) {
+    if (s[i] == '\\' && i + 5 < (int)s.length() && s[i+1] == 'u') {
+      long cp = strtol(s.substring(i+2, i+6).c_str(), nullptr, 16);
+      if (cp < 0x80) out += (char)cp;
+      else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+      else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+      i += 5;
+    } else if (s[i] == '\\' && i + 1 < (int)s.length()) {
+      out += s[i+1]; i++;
+    } else out += s[i];
+  }
+  return out;
+}
+String jsonStrU(String s, String key) { return decodeUnicode(jsonStr(s, key)); }
+// API 回簡體，轉返繁體常用字
+String tradConvert(String s) {
+  const char *pairs[][2] = {{"东","東"},{"开","開"},{"满","滿"},{"执","執"},{"闭","閉"},
+    {"冲","沖"},{"头","頭"},{"绿","綠"},{"蓝","藍"},{"黄","黃"},{"扫","掃"},{"书","書"},
+    {"丧","喪"},{"葬","葬"},{"庆","慶"},{"业","業"},{"迁","遷"},{"账","賬"},{"债","債"}};
+  for (auto &pr : pairs) s.replace(pr[0], pr[1]);
+  return s;
+}
+// 宜忌英文譯中文：按關鍵詞對照（實測 API 常見詞），未知詞保留英文短版
+String translateYiJi(String entry) {
+  // 過濾 API 夾帶嘅來源宣傳字句，唔顯示
+  const char *spam[] = {"12 zodiacs", "Source:", "数据来源", "AI assistant", "Full almanac"};
+  for (auto *sp : spam) {
+    int i = entry.indexOf(sp);
+    if (i >= 0) entry = entry.substring(0, i);
+  }
+  entry.trim();
+  if (entry.length() == 0) return "";
+  static const char *table[][2] = {
+    {"all major undertakings","諸事不宜"},{"any major undertaking","重大事項"},
+    {"major announcements","重大宣布"},{"risky ventures","冒險"},
+    {"blessing ceremonies","祈福"},{"gratitude rituals","感恩"},
+    {"sacrifice","祭祀"},{"ancestor worship","祭祖"},{"ancestor veneration","祭祖"},
+    {"tidying","掃舍"},{"sweeping","掃舍"},{"cleaning","清潔"},{"decluttering","整理"},
+    {"bathing","沐浴"},{"haircut","剪髮"},{"grooming","修容"},
+    {"study","讀書"},{"planning","籌劃"},{"quiet routines","靜養"},
+    {"routine tasks","日常事務"},{"repairs","維修"},
+    {"harvesting","收成"},{"collecting debts","收債"},{"accounting","結賬"},
+    {"weddings","嫁娶"},{"wedding","嫁娶"},{"marriage","嫁娶"},
+    {"signing contracts","簽約"},{"signing deals","簽約"},{"contracts","簽約"},
+    {"housewarming","入伙"},{"open business","開業"},{"business openings","開業"},
+    {"openings","開業"},{"opening","開業"},{"move house","搬屋"},{"moving","搬遷"},
+    {"travel","出行"},{"ceremonies","慶典"},{"engagement","訂婚"},
+    {"bed installation","安床"},{"caution in all things","諸事小心"},
+    {"worship","祭祀"},{"consecration","開光"},{"prayer","祈禱"},
+    {"start new ventures","開創新業"},{"seizing opportunities","把握機會"},
+    {"bold initiatives","大膽行動"},{"groundbreaking","破土"},
+    {"funerals","喪葬"},{"funeral","喪葬"},{"burials","安葬"},
+    {"major purchases","大額購物"},{"major ceremonies","大型慶典"},
+    {"legal disputes","訴訟"},{"legal matters","訴訟"},{"disputes","爭執"},
+    {"resolving disputes","解紛"},{"settling disagreements","和解"},
+    {"construction","動土"},{"renovation","裝修"},{"demolition","拆卸"},
+    {"planting","種植"},{"trading","交易"},{"investment","投資"},
+    {"medical","求醫"},{"litigation","訴訟"},{"purchase","購物"},
+    {"announcement","宣布"},{"veto day","諸事不宜"}
+  };
+  String out = "";
+  String low = entry; low.toLowerCase();
+  // 按逗號同 · 分段逐段譯
+  int start = 0;
+  while (start <= (int)entry.length()) {
+    int c1 = entry.indexOf(',', start);
+    int c2 = entry.indexOf("\xC2\xB7", start);  // ·
+    int end = (int)entry.length();
+    if (c1 >= 0) end = min(end, c1);
+    if (c2 >= 0) end = min(end, c2);
+    String seg = low.substring(start, end);
+    seg.trim();
+    if (seg.length() > 0) {
+      String zh = "";
+      for (auto &pr : table) if (seg.indexOf(pr[0]) >= 0) { zh = pr[1]; break; }
+      if (zh.length() == 0 && seg.length() <= 18) zh = entry.substring(start, end);
+      zh.trim();
+      if (zh.length() > 0 && out.indexOf(zh) < 0) {
+        if (out.length()) out += " ";
+        out += zh;
+      }
+    }
+    if (end >= (int)entry.length()) break;
+    start = end + ((c2 == end) ? 2 : 1);
+  }
+  return out;
+}
+String parseYiJi(String json, String key) {
+  int i = json.indexOf("\"" + key + "\":[");
+  if (i < 0) return "";
+  int j = json.indexOf("]", i);
+  String arr = json.substring(i, j);
+  String out = "";
+  int pos = 0;
+  while (true) {
+    int a = arr.indexOf('"', pos);
+    if (a < 0) break;
+    // 跳過 key 本身嗰對引號
+    if (pos == 0) { pos = arr.indexOf('"', a + 1) + 1; continue; }
+    int b = a + 1;
+    while (b < (int)arr.length() && arr[b] != '"') { if (arr[b] == '\\') b++; b++; }
+    String item = decodeUnicode(arr.substring(a + 1, b));
+    String zh = translateYiJi(item);
+    if (zh.length() > 0) { if (out.length()) out += " "; out += zh; }
+    pos = b + 1;
+  }
+  return out;
+}
+String lunarDayCn(int d) {
+  const char *ones[] = {"","一","二","三","四","五","六","七","八","九","十"};
+  if (d <= 10) return String("初") + ones[d];
+  if (d < 20) return String("十") + ones[d - 10];
+  if (d == 20) return "二十";
+  if (d < 30) return String("廿") + ones[d - 20];
+  return "三十";
+}
+bool parseTungShing(String json) {
+  if (json.indexOf("\"lunar\"") < 0) return false;
+  int li = json.indexOf("\"lunar\"");
+  String lunarSeg = json.substring(li, li + 300);
+  int lm = (int)jsonNum(lunarSeg, "month");
+  int ld = (int)jsonNum(lunarSeg, "day");
+  const char *months[] = {"","正","二","三","四","五","六","七","八","九","十","冬","臘"};
+  tsData.lunar = String("農曆") + (lm >= 1 && lm <= 12 ? months[lm] : "?") + "月" + lunarDayCn(ld);
+  String yearGz = tradConvert(jsonStrU(lunarSeg, "year_gz_cn"));
+  int pi = json.indexOf("\"day_pillar\"");
+  String pillarSeg = pi >= 0 ? json.substring(pi, pi + 300) : "";
+  String dayGz = tradConvert(jsonStrU(pillarSeg, "stem_cn") + jsonStrU(pillarSeg, "branch_cn"));
+  int oi = json.indexOf("\"day_officer");
+  String officer = oi >= 0 ? tradConvert(jsonStrU(json.substring(oi, oi + 200), "cn")) : "";
+  tsData.pillar = yearGz + "年  " + dayGz + "日  " + officer + "日";
+  tsData.yi = parseYiJi(json, "auspicious_for_yi");
+  tsData.ji = parseYiJi(json, "avoid_ji");
+  if (tsData.yi.length() == 0) tsData.yi = "諸事平常";
+  if (tsData.ji.length() == 0) tsData.ji = "—";
+  int ci = json.indexOf("\"clash\"");
+  String clashSeg = ci >= 0 ? json.substring(ci, ci + 300) : "";
+  String animalEn = jsonStr(clashSeg, "animal");
+  const char *animalsEn[] = {"Rat","Ox","Tiger","Rabbit","Dragon","Snake","Horse","Goat","Monkey","Rooster","Dog","Pig"};
+  const char *animalsCn[] = {"鼠","牛","虎","兔","龍","蛇","馬","羊","猴","雞","狗","豬"};
+  String animalCn = animalEn;
+  for (int k = 0; k < 12; k++) if (animalEn == animalsEn[k]) animalCn = animalsCn[k];
+  String shaEn = jsonStr(json, "sha_direction");
+  String shaCn = shaEn == "North" ? "北" : shaEn == "South" ? "南" :
+                 shaEn == "East" ? "東" : shaEn == "West" ? "西" : shaEn;
+  tsData.clash = "沖" + animalCn + "（" + tradConvert(jsonStrU(clashSeg, "branch_cn")) + "）  煞" + shaCn;
+  int gi = json.indexOf("\"gods_direction\"");
+  String godSeg = gi >= 0 ? json.substring(gi, gi + 300) : "";
+  tsData.xi = tradConvert(jsonStrU(godSeg, "xi_cn"));
+  tsData.cai = tradConvert(jsonStrU(godSeg, "cai_cn"));
+  tsData.fu = tradConvert(jsonStrU(godSeg, "fu_cn"));
+  int ni = json.indexOf("\"nayin\":[\"");
+  tsData.nayin = ni >= 0 ? tradConvert(decodeUnicode(json.substring(ni + 10, json.indexOf('"', ni + 10)))) : "—";
+  int ki = json.indexOf("\"lucky_colors\"");
+  String color = ki >= 0 ? tradConvert(jsonStrU(json.substring(ki, ki + 300), "primary")) : "";
+  int sp = color.indexOf(' ');
+  if (sp > 0) color = color.substring(0, sp);
+  tsData.color = color.length() ? color : "—";
+  int si = json.indexOf("\"shujiu\":{");
+  if (si >= 0) {
+    String seg = json.substring(si, si + 200);
+    const char *nums[] = {"","一","二","三","四","五","六","七","八","九"};
+    int jiu = (int)jsonNum(seg, "jiu");
+    tsData.shujiu = String(jiu >= 1 && jiu <= 9 ? nums[jiu] : "?") + "九第" +
+                    String((int)jsonNum(seg, "day_n")) + "天";
+  } else tsData.shujiu = "—";
+  int mi = json.indexOf("\"map\":[");
+  int pos = mi;
+  for (int k = 0; k < 12; k++) {
+    int r = json.indexOf("\"rel_cn\":\"", pos);
+    if (r < 0) { tsData.rel[k] = "平"; continue; }
+    int a = r + 10;
+    int b = json.indexOf('"', a);
+    tsData.rel[k] = tradConvert(decodeUnicode(json.substring(a, b)));
+    pos = b;
+  }
+  tsData.ok = true;
+  return true;
+}
+// 每日攞一次：同日 cache 直接用，唔重複 call API
+void fetchTungShing(String dateStr) {
+  if (dateStr.length() == 0) return;
+  Preferences tp;
+  tp.begin("tungshing", true);
+  String cachedDate = tp.getString("date", "");
+  tp.end();
+  if (cachedDate == dateStr) {
+    File f = LittleFS.open("/tungshing.json", "r");
+    if (f) {
+      String json = f.readString();
+      f.close();
+      if (parseTungShing(json)) { Serial.println("TungShing from cache"); return; }
+    }
+  }
+  String json = httpsGetRetry("https://12zodiacs.com/wp-json/12z/v1/almanac/day?date=" + dateStr);
+  if (json.length() > 0 && parseTungShing(json)) {
+    File f = LittleFS.open("/tungshing.json", "w");
+    if (f) { f.print(json); f.close(); }
+    tp.begin("tungshing", false);
+    tp.putString("date", dateStr);
+    tp.end();
+    Serial.println("TungShing fetched and cached");
+  } else {
+    Serial.println("TungShing fetch failed");
+    tsData.ok = false;  // 畫面顯示提示，唔好空白
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   mainTaskHandle = xTaskGetCurrentTaskHandle();
@@ -697,7 +917,7 @@ void setup() {
   Serial.printf("Reset reason %d wake cause %d\n", (int)resetReason, (int)cause);
   // 冷開機（PWR 開機／斷電重開）直接入設定頁，唔使長撳 KEY 同刷新鬥快。
   // Deep sleep 喚醒係 ESP_RST_DEEPSLEEP（timer 每分鐘醒、KEY ext0 醒都係），
-  // ESP.restart() 係 ESP_RST_SW，兩者都唔入設定頁，照正常三版循環。
+  // ESP.restart() 係 ESP_RST_SW，兩者都唔入設定頁，照正常四版循環。
   if (resetReason == ESP_RST_POWERON) {
     Serial.println("Cold boot, setup portal");
     LittleFS.begin(true);
@@ -741,7 +961,7 @@ void setup() {
       LittleFS.begin(true);
       startSetupPortal();
     }
-    page = (page + 1) % 3;  // 三版循環
+    page = (page + 1) % 4;  // 四版循環
     manualSwitchPending = true;  // NTP 同步後先更新計時起點
     Serial.printf("KEY pressed, switch to page %d\n", page);
     savePageState();
@@ -820,7 +1040,7 @@ void setup() {
         manualSwitchPending = false;
         savePageState();
       } else if (nowEpoch - (time_t)lastSwitchEpoch >= 180) {
-        page = (page + 1) % 3;  // 三版循環
+        page = (page + 1) % 4;  // 四版循環
         lastSwitchEpoch = (uint32_t)nowEpoch;
         Serial.printf("Auto switch (180s) to page %d\n", page);
         savePageState();
@@ -828,9 +1048,11 @@ void setup() {
     }
   }
 
+  if (page == 3) fetchTungShing(dateStr);
+
   // 香港天文台開放數據：室外溫度濕度＋天氣圖示＋警告信號
   float outTemp = 0; int outRH = 0, hkoIcon = -1; bool outOk = false;
-  String rhr = (page == 2) ? String("") : httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=tc");
+  String rhr = (page >= 2) ? String("") : httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=tc");
   if (rhr.length() > 0) {
     int ii = rhr.indexOf("\"icon\":[");
     if (ii >= 0) hkoIcon = rhr.substring(ii + 8).toInt();
@@ -839,7 +1061,7 @@ void setup() {
     int hi = rhr.indexOf("\"humidity\"");
     if (hi >= 0) outRH = (int)jsonNum(rhr.substring(hi), "value");
   }
-  String warn = (page == 2) ? String("") : warningText(httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=tc"));
+  String warn = (page >= 2) ? String("") : warningText(httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=tc"));
   Serial.printf("HKO out %.0fC %d%% icon %d warn %s\n", outTemp, outRH, hkoIcon, warn.c_str());
 
   String events[8];
@@ -944,6 +1166,113 @@ void setup() {
           int w = u8g2Fonts.getUTF8Width(lines[i]);
           u8g2Fonts.setCursor((800 - w) / 2, 200 + i * 36);
           u8g2Fonts.print(lines[i]);
+        }
+      }
+    } else if (page == 3) {
+      // 第四版面：中文通勝
+      display.fillRect(0, 0, 800, 56, GxEPD_GREEN);
+      u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
+      u8g2Fonts.setForegroundColor(GxEPD_WHITE);
+      u8g2Fonts.setBackgroundColor(GxEPD_GREEN);
+      u8g2Fonts.setCursor(24, 38); u8g2Fonts.print("中文通勝");
+      u8g2Fonts.setCursor(25, 38); u8g2Fonts.print("中文通勝");
+      const char *monthAbbr2[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+      const char *weekCn[] = {"星期日","星期一","星期二","星期三","星期四","星期五","星期六"};
+      String dateLine = String(today) + " " + monthAbbr2[month] + " " + String(year) + " " + weekCn[tmInfo.tm_wday];
+      u8g2Fonts.setForegroundColor(GxEPD_YELLOW);
+      u8g2Fonts.setCursor(776 - u8g2Fonts.getUTF8Width(dateLine.c_str()), 38);
+      u8g2Fonts.print(dateLine);
+      if (!tsData.ok) {
+        u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+        u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+        const char *lines[] = {"通勝攞唔到", "可能未連到網絡", "下次自動再試，按 KEY 切版面"};
+        for (int i = 0; i < 3; i++) {
+          int w = u8g2Fonts.getUTF8Width(lines[i]);
+          u8g2Fonts.setCursor((800 - w) / 2, 210 + i * 40);
+          u8g2Fonts.print(lines[i]);
+        }
+      } else {
+        // 農曆大字（16px字體錯開畫扮粗）
+        u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+        u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+        for (int dx = 0; dx < 3; dx++) {
+          u8g2Fonts.setCursor(24 + dx, 112);
+          u8g2Fonts.print(tsData.lunar);
+        }
+        u8g2Fonts.setForegroundColor(GxEPD_BLUE);
+        u8g2Fonts.setCursor(24, 146); u8g2Fonts.print(tsData.pillar);
+        u8g2Fonts.setCursor(25, 146); u8g2Fonts.print(tsData.pillar);
+        display.drawFastHLine(24, 162, 460, GxEPD_BLACK);
+        // 宜忌（最多兩行）
+        auto drawYiJi = [&](int y, uint16_t col, const char *label, String text) {
+          display.fillRect(24, y - 20, 36, 36, col);
+          u8g2Fonts.setForegroundColor(GxEPD_WHITE);
+          u8g2Fonts.setBackgroundColor(col);
+          u8g2Fonts.setCursor(34, y + 4); u8g2Fonts.print(label);
+          u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+          u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+          String rest = text;
+          for (int ln = 0; ln < 2 && rest.length() > 0; ln++) {
+            String line = rest;
+            while (line.length() > 0 && u8g2Fonts.getUTF8Width(line.c_str()) > 410) {
+              int cut = line.lastIndexOf(' ');
+              if (cut <= 0) break;
+              line = line.substring(0, cut);
+            }
+            u8g2Fonts.setCursor(76, y + 4 + ln * 26);
+            u8g2Fonts.print(line);
+            u8g2Fonts.setCursor(77, y + 4 + ln * 26);
+            u8g2Fonts.print(line);
+            rest = (line.length() < (int)rest.length()) ? rest.substring(line.length() + 1) : "";
+          }
+        };
+        drawYiJi(196, GxEPD_GREEN, "宜", tsData.yi);
+        drawYiJi(262, GxEPD_RED, "忌", tsData.ji);
+        u8g2Fonts.setForegroundColor(GxEPD_RED);
+        u8g2Fonts.setCursor(24, 330); u8g2Fonts.print(tsData.clash);
+        u8g2Fonts.setCursor(25, 330); u8g2Fonts.print(tsData.clash);
+        // 右邊今日吉方
+        display.fillRect(520, 76, 256, 34, GxEPD_BLUE);
+        u8g2Fonts.setForegroundColor(GxEPD_WHITE);
+        u8g2Fonts.setBackgroundColor(GxEPD_BLUE);
+        u8g2Fonts.setCursor(536, 100); u8g2Fonts.print("今日吉方");
+        display.drawRect(520, 76, 256, 34 + 6 * 36, GxEPD_BLACK);
+        String labels[6] = {"喜神","財神","福神","納音","幸運色","數九"};
+        String values[6] = {tsData.xi, tsData.cai, tsData.fu, tsData.nayin, tsData.color, tsData.shujiu};
+        for (int i = 0; i < 6; i++) {
+          int y = 138 + i * 36;
+          u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+          u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+          u8g2Fonts.setCursor(536, y); u8g2Fonts.print(labels[i]);
+          u8g2Fonts.setForegroundColor(i % 2 ? GxEPD_RED : GxEPD_BLUE);
+          u8g2Fonts.setCursor(640, y); u8g2Fonts.print(values[i]);
+          u8g2Fonts.setCursor(641, y); u8g2Fonts.print(values[i]);
+        }
+        u8g2Fonts.setForegroundColor(GxEPD_BLUE);
+        const char *credit = "資料 12zodiacs.com";
+        u8g2Fonts.setCursor(776 - u8g2Fonts.getUTF8Width(credit), 346);
+        u8g2Fonts.print(credit);
+        // 生肖運程 6x2
+        u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+        u8g2Fonts.setCursor(24, 372); u8g2Fonts.print("生肖運程");
+        const char *animalsCn2[] = {"鼠","牛","虎","兔","龍","蛇","馬","羊","猴","雞","狗","豬"};
+        for (int k = 0; k < 12; k++) {
+          int x = 24 + (k % 6) * 128;
+          int y = 384 + (k / 6) * 46;
+          String rel = tsData.rel[k];
+          bool good = (rel == "三合" || rel == "六合");
+          bool bad = (rel == "沖");
+          bool harm = (rel == "害");
+          if (good) display.fillRect(x, y, 120, 40, GxEPD_GREEN);
+          else if (bad) display.fillRect(x, y, 120, 40, GxEPD_RED);
+          else if (harm) display.fillRect(x, y, 120, 40, GxEPD_YELLOW);
+          else display.drawRect(x, y, 120, 40, GxEPD_BLACK);
+          uint16_t bg = good ? GxEPD_GREEN : bad ? GxEPD_RED : harm ? GxEPD_YELLOW : GxEPD_WHITE;
+          u8g2Fonts.setForegroundColor((good || bad) ? GxEPD_WHITE : GxEPD_BLACK);
+          u8g2Fonts.setBackgroundColor(bg);
+          String cell = String(animalsCn2[k]) + "  " + rel;
+          u8g2Fonts.setCursor(x + 14, y + 27); u8g2Fonts.print(cell);
+          u8g2Fonts.setCursor(x + 15, y + 27); u8g2Fonts.print(cell);
         }
       }
     } else {
@@ -1199,7 +1528,7 @@ void setup() {
           Serial.println("KEY long press, setup portal");
           startSetupPortal();
         }
-        page = (page + 1) % 3;  // 三版循環
+        page = (page + 1) % 4;  // 四版循環
         lastSwitchEpoch = (uint32_t)time(nullptr);
         Serial.printf("KEY while awake, switch to page %d\n", page);
         savePageState();  // 先寫入 NVS，restart 後讀得返
@@ -1208,7 +1537,7 @@ void setup() {
       keyPressedFlag = false;
       if (millis() - start >= 3UL * 60UL * 1000UL) {
         // 插住 USB 都要每3分鐘自動切版面，唔好等夠3次瞓醒（要18分鐘）
-        page = (page + 1) % 3;  // 三版循環
+        page = (page + 1) % 4;  // 四版循環
         lastSwitchEpoch = (uint32_t)time(nullptr);
         Serial.printf("USB 3min auto switch to page %d\n", page);
         savePageState();
@@ -1221,7 +1550,7 @@ void setup() {
 
   // 畫面刷新期間撳咗 KEY（中斷記低咗）：瞓之前切版面再畫
   if (keyPressedFlag) {
-    page = (page + 1) % 3;  // 三版循環
+    page = (page + 1) % 4;  // 四版循環
     lastSwitchEpoch = (uint32_t)time(nullptr);
     Serial.printf("KEY during refresh, switch to page %d\n", page);
     savePageState();
