@@ -15,6 +15,7 @@
 #include <Fonts/FreeSans9pt7b.h>
 #include <Wire.h>
 #include "driver/rtc_io.h"
+#include <esp_system.h>  // esp_reset_reason() 分辨冷開機
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 
@@ -25,7 +26,8 @@
 #define EPD_RST 12
 #define EPD_BUSY 13
 #define KEY_PIN 4  // KEY掣 GPIO4，低電平，官方config.h核實
-int page = 0;        // 0=月曆日程 1=九天預報（存 NVS，restart/斷電都保留）
+#define AXP_IRQ_PIN 21  // AXP2101 IRQ -> GPIO21（官方 v2.0 原理圖 GP21 AXP_IRQ），低電平
+int page = 0;        // 0=月曆日程 1=九天預報 2=全屏相片（存 NVS，restart/斷電都保留）
 uint32_t lastSwitchEpoch = 0;  // 上次切版面嘅 NTP 時間（存 NVS）
 bool manualSwitchPending = false;  // 撳KEY切咗，等 NTP 同步後更新 lastSwitchEpoch
 volatile bool keyPressedFlag = false;  // 醒住嗰陣撳 KEY 嘅中斷旗標
@@ -37,6 +39,7 @@ U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 XPowersPMU power;
 Preferences prefs;
 WebServer server(80);
+unsigned long setupLastActivity = 0;  // 設定頁最後操作時間，閒置5分鐘自動入正常版面
 
 // RTC_DATA_ATTR 喺呢塊板 ESP.restart() 後冇保留（Serial 證據：switch to page 1
 // 之後 restart 變返 Page 0），所以版面狀態改存 NVS Preferences。
@@ -53,7 +56,7 @@ void loadPageState() {
   page = ps.getInt("page", 0);
   lastSwitchEpoch = ps.getUInt("lastsw", 0);
   ps.end();
-  if (page != 0 && page != 1) page = 0;
+  if (page < 0 || page > 2) page = 0;
 }
 const char *alpn_protos[] = {"http/1.1", NULL};
 
@@ -165,13 +168,266 @@ void drawWeatherIcon(int cx, int cy, int icon, bool onWhite = false) {
   else { cloud(cx,cy,cloudCol); }
 }
 
+// ===== 熄機清屏 =====
+// 用法：開機按 PWR 一下（ONLEVEL 128ms）；關機長按 PWR 五秒，
+// 清屏顯示「已關機」再軟件 shutdown。短按唔熄機。
+// 舊版靠主流程 poll IRQ：下載天氣/iCal、NTP、刷新嗰陣主流程阻塞，
+// poll 覆蓋唔到全部狀態，又無條件 clearIrqStatus，撳掣有機會俾清走，
+// 所以有時熄到有時熄唔到。
+// 新版用獨立 task 監察 AXP_IRQ pin（GPIO21，官方 v2.0 原理圖）：
+// PWR 按下同放開各出一個 edge IRQ（status reg 0x49 bit0/bit1），
+// task 計時，夠五秒未放開就清屏熄機，唔受主流程阻塞影響。
+// Deep sleep 期間用 ext1（KEY GPIO4 + AXP_IRQ GPIO21，ANY_LOW）即刻醒，
+// 唔使等每分鐘 timer。硬件長按斷電（OFFLEVEL）調到10秒做 failsafe，
+// 清屏刷新約25秒，期間暫停硬件斷電（REG 0x22 bit1 btn_pwroff_en），
+// 唔係會中途斷電刷新唔完。
+bool pmuConfigured = false;
+volatile bool pwrHolding = false;  // PWR 撳住未放（task 更新）
+TaskHandle_t mainTaskHandle = nullptr;
+SemaphoreHandle_t i2cMutex = nullptr;
+void ensureI2cMutex() { if (!i2cMutex) i2cMutex = xSemaphoreCreateMutex(); }
+void i2cLock() { ensureI2cMutex(); xSemaphoreTake(i2cMutex, portMAX_DELAY); }
+void i2cUnlock() { if (i2cMutex) xSemaphoreGive(i2cMutex); }
+// 熄機路徑用：主流程可能俾 suspend 嗰陣揸住 mutex，等唔到就照行，唔好死鎖
+bool i2cLockTimeout() {
+  ensureI2cMutex();
+  return xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE;
+}
+
+// 以下 I2C helper 假設 caller 已 i2cLock()
+void axpWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(AXP2101_SLAVE_ADDRESS);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+uint8_t axpReadReg(uint8_t reg) {
+  Wire.beginTransmission(AXP2101_SLAVE_ADDRESS);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  if (Wire.requestFrom(AXP2101_SLAVE_ADDRESS, 1) != 1) return 0;
+  return Wire.read();
+}
+void setBtnPowerOff(bool en) {
+  // I2C read-modify-write REG 0x22 bit1 btn_pwroff_en
+  uint8_t v = axpReadReg(0x22);
+  axpWriteReg(0x22, en ? (v | 0x02) : (v & ~0x02));
+}
+void clearAxpIrqLocked() {
+  axpWriteReg(0x48, 0xFF);
+  axpWriteReg(0x49, 0xFF);
+  axpWriteReg(0x4A, 0xFF);
+}
+
+void shutdownNow(const char *reason);  // forward
+void powerKeyTask(void *arg) {
+  pinMode(AXP_IRQ_PIN, INPUT_PULLUP);
+  unsigned long pressStart = 0;
+  while (true) {
+    if (digitalRead(AXP_IRQ_PIN) == LOW) {
+      i2cLock();
+      uint8_t st = axpReadReg(0x49);
+      if (st) axpWriteReg(0x49, st);  // write-1-to-clear，只清讀到嘅 bit
+      i2cUnlock();
+      bool edge = (st & 0x03) != 0;  // bit0/bit1 = PWR 按下/放開 edge
+      if (edge && (st & 0x03) == 0x03 && !pwrHolding) {
+        // 按下+放開一齊到（短按）：唔熄機
+      } else if (edge && !pwrHolding) {
+        pwrHolding = true;
+        pressStart = millis();
+        Serial.println("PWR pressed, hold 5s to shut down");
+      } else if (edge && pwrHolding) {
+        pwrHolding = false;
+        Serial.println("PWR released, shutdown cancelled");
+      }
+      // long/short press bit 唔理，計時以 edge 為準
+    }
+    if (pwrHolding && millis() - pressStart >= 5000) {
+      pwrHolding = false;
+      // 主流程可能阻塞緊下載/刷新，先 suspend，唔好同清屏爭 SPI/I2C
+      if (mainTaskHandle && mainTaskHandle != xTaskGetCurrentTaskHandle())
+        vTaskSuspend(mainTaskHandle);
+      shutdownNow("PWR held 5s");
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+void configurePowerKey() {
+  ensureI2cMutex();
+  i2cLock();
+  setBtnPowerOff(true);  // 硬件長按斷電做 failsafe（清屏時先暫停）
+  power.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);  // 按一下開機
+  power.setPowerKeyPressOffTime(XPOWERS_POWEROFF_10S);  // 硬件斷電10秒，軟件5秒先行
+  // IRQ enable 直接寫 register：只開 PWR edge/short/long（0x41 bit0-3），
+  // 其他 IRQ 唔開，IRQ pin 先唔會俾無關事件拉低。
+  axpWriteReg(0x40, 0x00);
+  axpWriteReg(0x41, 0x0F);
+  axpWriteReg(0x42, 0x00);
+  clearAxpIrqLocked();
+  i2cUnlock();
+  pmuConfigured = true;
+  static bool taskStarted = false;
+  if (!taskStarted) {
+    taskStarted = true;
+    xTaskCreatePinnedToCore(powerKeyTask, "pwrkey", 4096, nullptr, 2, nullptr, 0);
+  }
+}
+
+void drawShutdownScreen() {
+  Wire.begin(47, 48);
+  bool locked = i2cLockTimeout();
+  if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48)) {
+    power.setALDO4Voltage(3300);
+    power.enableALDO4();
+  }
+  if (locked) i2cUnlock();
+  delay(500);
+  SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+  display.init(115200);
+  u8g2Fonts.begin(display);
+  u8g2Fonts.setFontMode(1);
+  u8g2Fonts.setFontDirection(0);
+  u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
+  display.setRotation(2);  // 相框倒轉擺，顯示旋轉180度
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+    u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+    const char *msg = "已關機";
+    int w = u8g2Fonts.getUTF8Width(msg);
+    // 16px字體畫多次錯開扮粗大字
+    for (int dx = 0; dx < 3; dx++)
+      for (int dy = 0; dy < 3; dy++) {
+        u8g2Fonts.setCursor((800 - w) / 2 + dx, 240 + dy);
+        u8g2Fonts.print(msg);
+      }
+    const char *sub = "按 PWR 一下開機";
+    u8g2Fonts.setForegroundColor(GxEPD_BLUE);
+    u8g2Fonts.setCursor((800 - u8g2Fonts.getUTF8Width(sub)) / 2, 300);
+    u8g2Fonts.print(sub);
+  } while (display.nextPage());
+  display.hibernate();
+}
+void shutdownNow(const char *reason) {
+  Serial.printf("Shutdown request (%s), clearing screen\n", reason);
+  ensureI2cMutex();
+  // 主流程可能俾 suspend 嗰陣啱啱揸住 I2C mutex，等一陣攞唔到就照行
+  bool locked = i2cLockTimeout();
+  setBtnPowerOff(false);  // 清屏25秒期間唔好俾硬件長按斷電中途切斷
+  clearAxpIrqLocked();
+  if (locked) i2cUnlock();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  drawShutdownScreen();
+  Serial.println("Screen cleared, power off");
+  locked = i2cLockTimeout();
+  power.shutdown();  // 軟件熄機（REG10H soft_pwroff）
+  if (locked) i2cUnlock();
+  delay(2000);
+  // 如果 shutdown 冇切斷（例如插住 USB），入無限 deep sleep，
+  // 畫面保持「已關機」，撳 KEY 先醒返。
+  // 呢度唔用 AXP_IRQ wake：放開 PWR 嘅 edge 會即刻叫醒，循環。
+  locked = i2cLockTimeout();
+  clearAxpIrqLocked();
+  if (locked) i2cUnlock();
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY_PIN, 0);
+  rtc_gpio_pullup_en((gpio_num_t)KEY_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)KEY_PIN);
+  esp_deep_sleep_start();
+}
+// 舊版主流程 poll 已由 powerKeyTask 取代，保留空函數俾現有呼叫點
+void pollPowerKey() {}
+
+// 開機／設定頁使用說明畫面（中文，避開字體缺字如「濕」「撳」）
+// 呼叫前要先開好熱點同 server，咁刷新嗰約25秒手機都連到 BruceClock-Setup，
+// 唔會俾螢幕刷新阻塞開熱點；網頁回應可能要等刷新完，先至載入到。
+void drawSetupInstructions() {
+  Wire.begin(47, 48);
+  i2cLock();
+  bool pmuOk = power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48);
+  if (pmuOk) {
+    power.setALDO4Voltage(3300);
+    power.enableALDO4();
+    power.enableVbusVoltageMeasure();
+  }
+  i2cUnlock();
+  if (pmuOk) configurePowerKey();  // 長按 PWR 五秒清屏熄機（獨立 task 監察）
+  delay(500);
+  SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+  display.init(115200);
+  u8g2Fonts.begin(display);
+  u8g2Fonts.setFontMode(1);
+  u8g2Fonts.setFontDirection(0);
+  u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
+  display.setRotation(2);  // 相框倒轉擺，顯示旋轉180度
+  display.setFullWindow();
+  const char *steps[5] = {
+    "開機按 PWR 一下，關機長按 PWR 五秒等清屏",
+    "手機連去 BruceClock-Setup",
+    "瀏覽器開 192.168.4.1 設定 Wi-Fi 上載相片",
+    "按「完成／開始使用」",
+    "短按 KEY 切版面，每 3 分鐘自動切"
+  };
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    // 綠色標題欄
+    display.fillRect(0, 0, 800, 64, GxEPD_GREEN);
+    u8g2Fonts.setForegroundColor(GxEPD_WHITE);
+    u8g2Fonts.setBackgroundColor(GxEPD_GREEN);
+    const char *title = "使用說明";
+    int titleW = u8g2Fonts.getUTF8Width(title);
+    // 字體得16px，畫兩次錯開1px扮粗體，標題醒目啲
+    u8g2Fonts.setCursor((800 - titleW) / 2, 40);
+    u8g2Fonts.print(title);
+    u8g2Fonts.setCursor((800 - titleW) / 2 + 1, 40);
+    u8g2Fonts.print(title);
+    // 五個步驟：綠色圓圈數字＋中文說明
+    for (int i = 0; i < 5; i++) {
+      int cy = 112 + i * 68;
+      display.fillCircle(84, cy - 6, 26, GxEPD_GREEN);
+      display.setFont(&FreeSansBold18pt7b);
+      display.setTextColor(GxEPD_WHITE);
+      int16_t bx, by; uint16_t bw, bh;
+      String num = String(i + 1);
+      display.getTextBounds(num, 0, 0, &bx, &by, &bw, &bh);
+      display.setCursor(84 - bw / 2, cy + 6);
+      display.print(num);
+      u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+      u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+      u8g2Fonts.setCursor(140, cy);
+      u8g2Fonts.print(steps[i]);
+      u8g2Fonts.setCursor(141, cy);  // 錯開1px扮粗體，易睇啲
+      u8g2Fonts.print(steps[i]);
+      if (i < 4) display.drawFastHLine(140, cy + 28, 600, GxEPD_BLUE);
+    }
+    // 頁腳提示
+    const char *foot = "等 5 分鐘會自動開始使用";
+    u8g2Fonts.setForegroundColor(GxEPD_BLUE);
+    u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+    u8g2Fonts.setCursor((800 - u8g2Fonts.getUTF8Width(foot)) / 2, 462);
+    u8g2Fonts.print(foot);
+    server.handleClient();  // 刷新前處理一次請求，減少等待
+  } while (display.nextPage());
+  display.hibernate();
+  setupLastActivity = millis();  // 刷新用咗時間，閒置5分鐘由畫面出好先計
+}
+
 void startSetupPortal() {
+  setupLastActivity = millis();
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("BruceClock-Setup");
   server.on("/", []() {
+    setupLastActivity = millis();
     int n = WiFi.scanNetworks();
     String html = "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;padding:20px'>";
-    html += "<h2>智能鐘設定</h2><form action='/save' method='post'>";
+    html += "<h2>智能鐘設定</h2>";
+    html += "<form action='/done' method='post'><p><button style='font-size:22px;padding:14px 30px;width:100%;background:#0a7d2c;color:#fff;border:0;border-radius:8px'>完成／開始使用</button></p></form>";
+    html += "<p>唔使改設定就撳上面。5 分鐘冇操作會自動開始使用。</p><hr>";
+    html += "<form action='/save' method='post'>";
     html += "<p>揀你屋企 Wi-Fi：<br><select name='ssid' style='font-size:18px;width:100%'>";
     for (int i = 0; i < n; i++) html += "<option>" + WiFi.SSID(i) + "</option>";
     html += "</select></p><p>Wi-Fi 密碼：<br><input name='pass' type='password' style='font-size:18px;width:100%'></p>";
@@ -179,7 +435,7 @@ void startSetupPortal() {
     html += "<p><button style='font-size:20px;padding:10px 30px'>儲存</button></p></form>";
     html += "<hr><h2>上載相片</h2><p><input type='file' id='f' accept='image/*' style='font-size:18px'></p>";
     html += "<p><button onclick='up()' style='font-size:20px;padding:10px 30px'>上載相片</button></p><p id='msg'></p>";
-    html += "<canvas id='c' width='316' height='276' style='display:none'></canvas>";
+    html += "<canvas id='c' width='800' height='480' style='width:100%' style='display:none'></canvas>";
     html += "<script>"
       "async function up(){"
       "const file=document.getElementById('f').files[0];"
@@ -190,26 +446,26 @@ void startSetupPortal() {
       "await img.decode();"
       "const cv=document.getElementById('c');"
       "const ctx=cv.getContext('2d');"
-      "const scale=Math.max(316/img.width,276/img.height);"
+      "const scale=Math.max(800/img.width,480/img.height);"
       "const w=img.width*scale,h=img.height*scale;"
-      "ctx.drawImage(img,(316-w)/2,(276-h)/2,w,h);"
-      "const d=ctx.getImageData(0,0,316,276);"
+      "ctx.drawImage(img,(800-w)/2,(480-h)/2,w,h);"
+      "const d=ctx.getImageData(0,0,800,480);"
       "const px=d.data;"
       "const pal=[[0,0,0],[255,255,255],[255,0,0],[255,255,0],[0,0,255],[0,180,0]];"
-      "const out=new Uint8Array(316*276);"
-      "for(let y=0;y<276;y++){for(let x=0;x<316;x++){"
-      "const i=(y*316+x)*4;"
+      "const out=new Uint8Array(800*480);"
+      "for(let y=0;y<480;y++){for(let x=0;x<800;x++){"
+      "const i=(y*800+x)*4;"
       "let best=0,bd=1e12;"
       "for(let p=0;p<6;p++){"
       "const dr=px[i]-pal[p][0],dg=px[i+1]-pal[p][1],db=px[i+2]-pal[p][2];"
       "const dist=dr*dr+dg*dg+db*db;"
       "if(dist<bd){bd=dist;best=p;}}"
-      "out[y*316+x]=best;"
+      "out[y*800+x]=best;"
       "const er=px[i]-pal[best][0],eg=px[i+1]-pal[best][1],eb=px[i+2]-pal[best][2];"
       "const spread=(dx,dy,f)=>{"
       "const nx=x+dx,ny=y+dy;"
-      "if(nx<0||nx>=316||ny>=276)return;"
-      "const j=(ny*316+nx)*4;"
+      "if(nx<0||nx>=800||ny>=480)return;"
+      "const j=(ny*800+nx)*4;"
       "px[j]+=er*f;px[j+1]+=eg*f;px[j+2]+=eb*f;};"
       "spread(1,0,7/16);spread(-1,1,3/16);spread(0,1,5/16);spread(1,1,1/16);"
       "}}"
@@ -221,7 +477,14 @@ void startSetupPortal() {
       "</script></body></html>";
     server.send(200, "text/html", html);
   });
+  server.on("/done", HTTP_POST, []() {
+    setupLastActivity = millis();
+    server.send(200, "text/html", "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;padding:20px'><h2>開始使用</h2><p>相框會重新開機，入返正常版面。</p></body></html>");
+    delay(1000);
+    ESP.restart();  // software restart，唔係冷開機，唔會再入設定頁
+  });
   server.on("/save", HTTP_POST, []() {
+    setupLastActivity = millis();
     prefs.begin("clock", false);
     prefs.putString("ssid", server.arg("ssid"));
     prefs.putString("pass", server.arg("pass"));
@@ -232,6 +495,9 @@ void startSetupPortal() {
     ESP.restart();
   });
   server.on("/photo", HTTP_POST, []() {
+    setupLastActivity = millis();
+    page = 2;  // 上載完即刻顯示相片版面
+    savePageState();
     server.send(200, "text/plain", "ok");
     delay(1000);
     ESP.restart();
@@ -241,6 +507,7 @@ void startSetupPortal() {
     if (up.status == UPLOAD_FILE_START) {
       f = LittleFS.open("/photo.bin", "w");
     } else if (up.status == UPLOAD_FILE_WRITE) {
+      setupLastActivity = millis();
       if (f) f.write(up.buf, up.currentSize);
     } else if (up.status == UPLOAD_FILE_END) {
       if (f) f.close();
@@ -248,8 +515,16 @@ void startSetupPortal() {
     }
   });
   server.begin();
+  Serial.println("Setup portal: BruceClock-Setup / 192.168.4.1 (idle 5 min -> normal)");
+  // 熱點同 server 開好先畫說明畫面，刷新期間手機照連到熱點
+  drawSetupInstructions();
   while (true) {
+    pollPowerKey();  // 設定頁長按 PWR 五秒清屏熄機（task 監察）
     server.handleClient();
+    if (millis() - setupLastActivity >= 5UL * 60UL * 1000UL) {
+      Serial.println("Setup portal idle 5 min, start normal pages");
+      ESP.restart();  // software restart，唔會再入設定頁
+    }
     delay(10);
   }
 }
@@ -383,7 +658,7 @@ bool shtc3Cmd(uint16_t cmd) {
   Wire.write((uint8_t)(cmd & 0xFF));
   return Wire.endTransmission() == 0;
 }
-bool readSHTC3(float &tempC, float &rh) {
+bool readSHTC3Locked(float &tempC, float &rh) {
   for (int attempt = 0; attempt < 3; attempt++) {
     if (!shtc3Cmd(0x3517)) { delay(5); continue; }  // wakeup
     delay(1);
@@ -404,13 +679,69 @@ bool readSHTC3(float &tempC, float &rh) {
   return false;
 }
 
+bool readSHTC3(float &tempC, float &rh) {
+  i2cLock();
+  bool ok = readSHTC3Locked(tempC, rh);
+  i2cUnlock();
+  return ok;
+}
+
 void setup() {
   Serial.begin(115200);
+  mainTaskHandle = xTaskGetCurrentTaskHandle();
+  ensureI2cMutex();
   pinMode(KEY_PIN, INPUT_PULLUP);
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   loadPageState();  // 由 NVS 讀返版面，restart 後唔會變返第一版
-  if (cause == ESP_SLEEP_WAKEUP_EXT0) {  // 瞓緊撳KEY即刻切版面
-    page = 1 - page;
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  Serial.printf("Reset reason %d wake cause %d\n", (int)resetReason, (int)cause);
+  // 冷開機（PWR 開機／斷電重開）直接入設定頁，唔使長撳 KEY 同刷新鬥快。
+  // Deep sleep 喚醒係 ESP_RST_DEEPSLEEP（timer 每分鐘醒、KEY ext0 醒都係），
+  // ESP.restart() 係 ESP_RST_SW，兩者都唔入設定頁，照正常三版循環。
+  if (resetReason == ESP_RST_POWERON) {
+    Serial.println("Cold boot, setup portal");
+    LittleFS.begin(true);
+    startSetupPortal();  // 撳「完成／開始使用」或閒置5分鐘，restart 入正常版面
+  }
+  uint64_t ext1Mask = (cause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
+  if (cause == ESP_SLEEP_WAKEUP_EXT1 && (ext1Mask & (1ULL << AXP_IRQ_PIN)) &&
+      !(ext1Mask & (1ULL << KEY_PIN))) {
+    // 瞓緊撳 PWR：ext1 即刻醒，唔等 timer。繼續計長按五秒：
+    // 放開就取消（短按唔熄機，照正常刷新），夠五秒就清屏熄機。
+    Serial.println("PWR wake from sleep, hold 5s to shut down");
+    Wire.begin(47, 48);
+    i2cLock();
+    power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48);
+    uint8_t st = axpReadReg(0x49);
+    clearAxpIrqLocked();
+    i2cUnlock();
+    if ((st & 0x03) != 0x03) {  // 兩個 edge 一齊到 = 已放開，短按取消
+      pinMode(AXP_IRQ_PIN, INPUT_PULLUP);
+      unsigned long holdStart = millis();
+      bool released = false;
+      while (millis() - holdStart < 5000) {
+        if (digitalRead(AXP_IRQ_PIN) == LOW) {
+          i2cLock();
+          uint8_t st2 = axpReadReg(0x49);
+          if (st2) axpWriteReg(0x49, st2);
+          i2cUnlock();
+          if (st2 & 0x03) { released = true; break; }
+        }
+        delay(20);
+      }
+      if (!released) shutdownNow("PWR held 5s from sleep");
+      Serial.println("PWR released, shutdown cancelled");
+    }
+  }
+  if (cause == ESP_SLEEP_WAKEUP_EXT1 && (ext1Mask & (1ULL << KEY_PIN))) {  // 瞓緊撳KEY即刻切版面；長撳3秒入設定頁上載相片
+    unsigned long holdStart = millis();
+    while (digitalRead(KEY_PIN) == LOW && millis() - holdStart < 3000) delay(10);
+    if (digitalRead(KEY_PIN) == LOW) {  // 長撳：入設定頁（BruceClock-Setup）
+      Serial.println("KEY long press, setup portal");
+      LittleFS.begin(true);
+      startSetupPortal();
+    }
+    page = (page + 1) % 3;  // 三版循環
     manualSwitchPending = true;  // NTP 同步後先更新計時起點
     Serial.printf("KEY pressed, switch to page %d\n", page);
     savePageState();
@@ -426,10 +757,16 @@ void setup() {
   keyPressedFlag = false;
   attachInterrupt(digitalPinToInterrupt(KEY_PIN), keyISR, FALLING);
   Wire.begin(47, 48);
-  if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48)) {
+  i2cLock();
+  bool pmuOk = power.begin(Wire, AXP2101_SLAVE_ADDRESS, 47, 48);
+  if (pmuOk) {
     power.setALDO4Voltage(3300);
     power.enableALDO4();
     power.enableVbusVoltageMeasure();  // 俾下面偵測 USB 插入用
+  }
+  i2cUnlock();
+  if (pmuOk) {
+    configurePowerKey();  // 長按 PWR 五秒清屏熄機（獨立 task 監察）
     Serial.println("Display power on");
   } else {
     Serial.println("PMU not found");
@@ -456,6 +793,7 @@ void setup() {
   WiFi.begin(ssid.c_str(), pass.c_str());
   int waited = 0;
   while (WiFi.status() != WL_CONNECTED && waited < 30) {
+    pollPowerKey();
     delay(500);
     waited++;
   }
@@ -482,7 +820,7 @@ void setup() {
         manualSwitchPending = false;
         savePageState();
       } else if (nowEpoch - (time_t)lastSwitchEpoch >= 180) {
-        page = 1 - page;
+        page = (page + 1) % 3;  // 三版循環
         lastSwitchEpoch = (uint32_t)nowEpoch;
         Serial.printf("Auto switch (180s) to page %d\n", page);
         savePageState();
@@ -492,7 +830,7 @@ void setup() {
 
   // 香港天文台開放數據：室外溫度濕度＋天氣圖示＋警告信號
   float outTemp = 0; int outRH = 0, hkoIcon = -1; bool outOk = false;
-  String rhr = httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=tc");
+  String rhr = (page == 2) ? String("") : httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=tc");
   if (rhr.length() > 0) {
     int ii = rhr.indexOf("\"icon\":[");
     if (ii >= 0) hkoIcon = rhr.substring(ii + 8).toInt();
@@ -501,7 +839,7 @@ void setup() {
     int hi = rhr.indexOf("\"humidity\"");
     if (hi >= 0) outRH = (int)jsonNum(rhr.substring(hi), "value");
   }
-  String warn = warningText(httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=tc"));
+  String warn = (page == 2) ? String("") : warningText(httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=tc"));
   Serial.printf("HKO out %.0fC %d%% icon %d warn %s\n", outTemp, outRH, hkoIcon, warn.c_str());
 
   String events[8];
@@ -510,7 +848,7 @@ void setup() {
   Fc fc[9]; int fcCount = 0;
   if (page == 0) {
     eventCount = fetchEvents(ical, offset, events);
-  } else {
+  } else if (page == 1) {
     String fnd = httpsGetRetry("https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=tc");
     int pos = 0;
     while (fcCount < 9) {
@@ -564,10 +902,51 @@ void setup() {
   int daysInPrev = dimTable[prevMonth];
   if (prevMonth == 1 && ((prevYear % 4 == 0 && prevYear % 100 != 0) || prevYear % 400 == 0)) daysInPrev = 29;
 
+  // 第三版面：全屏相片由 LittleFS 讀入 PSRAM（800x480，一像素一byte，192000 bytes；
+  // 分區 1.5MB SPIFFS/LittleFS，足夠存放）
+  uint8_t *photoBuf = nullptr;
+  if (page == 2) {
+    File pf = LittleFS.open("/photo.bin", "r");
+    if (pf && pf.size() == 800 * 480) {
+      photoBuf = (uint8_t *)ps_malloc(800 * 480);
+      if (photoBuf) pf.read(photoBuf, 800 * 480);
+    }
+    if (pf) pf.close();
+    Serial.printf("Photo page, buf %s\n", photoBuf ? "ok" : "none");
+  }
+
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
 
+    if (page == 2) {
+      // 第三版面：成版相片，冇頂行
+      if (photoBuf) {
+        const uint16_t pal[6] = {GxEPD_BLACK, GxEPD_WHITE, GxEPD_RED,
+                                 GxEPD_YELLOW, GxEPD_BLUE, GxEPD_GREEN};
+        for (int y = 0; y < 480; y++) {
+          int x = 0;
+          while (x < 800) {  // 橫向 run-length，減少 drawPixel 次數
+            uint8_t c = photoBuf[y * 800 + x];
+            int x2 = x + 1;
+            while (x2 < 800 && photoBuf[y * 800 + x2] == c) x2++;
+            if (c < 6 && c != 1) display.fillRect(x, y, x2 - x, 1, pal[c]);
+            x = x2;
+          }
+        }
+      } else {
+        u8g2Fonts.setFont(u8g2_font_unifont_h_chinese4);
+        u8g2Fonts.setForegroundColor(GxEPD_BLACK);
+        u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
+        const char *lines[] = {"未有相片", "長撳 KEY 三秒入設定頁",
+                               "手機連去 BruceClock-Setup", "上載相片"};
+        for (int i = 0; i < 4; i++) {
+          int w = u8g2Fonts.getUTF8Width(lines[i]);
+          u8g2Fonts.setCursor((800 - w) / 2, 200 + i * 36);
+          u8g2Fonts.print(lines[i]);
+        }
+      }
+    } else {
     // 頂行綠底白字：天氣圖示＋室外/室內溫濕，有警告加紅色
     display.fillRect(0, 0, 800, 44, GxEPD_GREEN);
     drawWeatherIcon(34, 22, hkoIcon);
@@ -789,6 +1168,7 @@ void setup() {
         // 濕字字體冇，唔顯示標籤
       }
     }
+    }  // page 0/1（有頂行）
 
   } while (display.nextPage());
   display.hibernate();
@@ -798,26 +1178,37 @@ void setup() {
   // 5 分鐘後照瞓 60 秒，醒返刷新畫面，再俾下一個 5 分鐘 upload 窗口，
   // 咁插住 USB 用嗰陣個鐘都唔會停喺舊時間。
   // 冇 USB（電池）：照舊瞓 60 秒。
-  if (power.isVbusIn() || power.getVbusVoltage() > 4000) {
+  auto usbPresent = []() {
+    i2cLock();
+    bool v = power.isVbusIn() || power.getVbusVoltage() > 4000;
+    i2cUnlock();
+    return v;
+  };
+  if (usbPresent()) {
     Serial.println("USB connected, staying awake for upload (max 5 min)");
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     unsigned long start = millis();
     while (millis() - start < 5UL * 60UL * 1000UL) {
-      if (!power.isVbusIn() && power.getVbusVoltage() <= 4000) break;
-      if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {  // 醒住嗰陣撳KEY即切版面
-        delay(50);
-        if (keyPressedFlag || digitalRead(KEY_PIN) == LOW) {
-          page = 1 - page;
-          lastSwitchEpoch = (uint32_t)time(nullptr);
-          Serial.printf("KEY while awake, switch to page %d\n", page);
-          savePageState();  // 先寫入 NVS，restart 後讀得返
-          ESP.restart();
+      pollPowerKey();  // USB 留醒期間長按 PWR 五秒清屏熄機（task 監察）
+      if (!usbPresent()) break;
+      if (digitalRead(KEY_PIN) == LOW) {  // 醒住嗰陣：短撳KEY切版面，長撳3秒入設定頁
+        unsigned long holdStart = millis();
+        while (digitalRead(KEY_PIN) == LOW && millis() - holdStart < 3000) delay(10);
+        if (digitalRead(KEY_PIN) == LOW) {
+          Serial.println("KEY long press, setup portal");
+          startSetupPortal();
         }
+        page = (page + 1) % 3;  // 三版循環
+        lastSwitchEpoch = (uint32_t)time(nullptr);
+        Serial.printf("KEY while awake, switch to page %d\n", page);
+        savePageState();  // 先寫入 NVS，restart 後讀得返
+        ESP.restart();
       }
+      keyPressedFlag = false;
       if (millis() - start >= 3UL * 60UL * 1000UL) {
         // 插住 USB 都要每3分鐘自動切版面，唔好等夠3次瞓醒（要18分鐘）
-        page = 1 - page;
+        page = (page + 1) % 3;  // 三版循環
         lastSwitchEpoch = (uint32_t)time(nullptr);
         Serial.printf("USB 3min auto switch to page %d\n", page);
         savePageState();
@@ -830,17 +1221,23 @@ void setup() {
 
   // 畫面刷新期間撳咗 KEY（中斷記低咗）：瞓之前切版面再畫
   if (keyPressedFlag) {
-    page = 1 - page;
+    page = (page + 1) % 3;  // 三版循環
     lastSwitchEpoch = (uint32_t)time(nullptr);
     Serial.printf("KEY during refresh, switch to page %d\n", page);
     savePageState();
     ESP.restart();
   }
 
+  // PWR 撳住嗰陣唔好瞓：等放開，或者夠五秒俾 task 清屏熄機
+  while (pwrHolding) delay(50);
   esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY_PIN, 0);  // 撳KEY低電平喚醒切版面
+  // KEY 切版面 + AXP_IRQ（PWR 長按熄機）都即刻喚醒，唔等 timer
+  esp_sleep_enable_ext1_wakeup((1ULL << KEY_PIN) | (1ULL << AXP_IRQ_PIN),
+                               ESP_EXT1_WAKEUP_ANY_LOW);
   rtc_gpio_pullup_en((gpio_num_t)KEY_PIN);
   rtc_gpio_pulldown_dis((gpio_num_t)KEY_PIN);
+  rtc_gpio_pullup_en((gpio_num_t)AXP_IRQ_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)AXP_IRQ_PIN);
   esp_deep_sleep_start();
 }
 
